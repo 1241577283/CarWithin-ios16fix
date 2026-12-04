@@ -384,6 +384,17 @@ final class NativeReceiver {
             }
         }
     }
+    /// Send an exact CarPlay media HID key without invoking the system music-app route.
+    func pressMediaKey(_ key: CarPlayInfo.MediaKey) {
+        queue.async { [weak self] in
+            guard let self, let media = self.activeMedia else {
+                self?.log(CWL("CarPlay 尚未连接，无法发送媒体键"))
+                return
+            }
+            media.pressHID(CarPlayInfo.HID.media, Data([key.rawValue]), release: Data([0]))
+        }
+    }
+
     /// Day/night appearance for CarPlay. Remembered across sessions and sent once the event channel is up.
     func setNightMode(_ night: Bool) {
         queue.async { [weak self] in
