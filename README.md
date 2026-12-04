@@ -1,4 +1,4 @@
-# CarWithin修复在ios16.5上的兼容性问题
+# 修复CarWithin在ios16.5上的兼容性问题
 本仓库是 [xmz28/CarWithin](https://github.com/xmz28/CarWithin) v1.0.8 的二次开发分支，在原项目基础上修复了ios16.5无法使用的兼容性问题并添加了自动连接功能。
 
 作者：JohnWick2011
