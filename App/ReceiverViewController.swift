@@ -214,6 +214,25 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let cfmotoStatus = StatusLabel()
     private let cfmotoAddressField = UITextField()
     private let instrumentAutoStartSwitch = UISwitch()
+    // 450SR Bluetooth auto-start and handlebar controls.
+    private let autoStartBluetoothSwitch = UISwitch()
+    private let autoStartWiFiSwitch = UISwitch()
+    private let autoStopSwitch = UISwitch()
+    private let autoStartNameField = UITextField()
+    private let autoStart = AutoStartCoordinator()
+    private var autoStartSuppressed = false
+    private var autoStartInProgress = false
+    private var autoStartLastTrigger = ""
+    private var lastDashboardSeen = Date()
+    private let handlebarSwitch = UISwitch()
+    private let handlebarDirectionSwitch = UISwitch()
+    private let handlebarRestoreSwitch = UISwitch()
+    private let handlebarEntSwitch = UISwitch()
+    private let handlebarRouteSwitch = UISwitch()
+    private let handlebarVolumeGestureSwitch = UISwitch()
+    private var handlebarLastEvent = ""
+    private var handlebarEventHistory: [String] = []
+
     private var instrumentAutoStartTimer: Timer?
     private var instrumentAutoStartProbing = false
     private var instrumentAutoStartSuppressed: String?
@@ -475,7 +494,13 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     override var prefersHomeIndicatorAutoHidden: Bool { fullscreenContainer != nil }
     private var displayedVideo = false
     private var identity: AccessoryIdentity?
-    private var running = false
+    private var running = false {
+        didSet {
+            let bridge = HandlebarMediaBridge.shared
+            if running { if bridge.isEnabled || bridge.restoresRoute { bridge.start() } }
+            else { bridge.stop() }
+        }
+    }
     private var checkingForUpdates = false
     private var updateCheckTask: Task<Void, Never>?
     private var updateTimer: Timer?
@@ -1760,7 +1785,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
     }
     @objc private func toggleReceiver() {
-        if running || waitingForNetwork { stop(); return }
+        if running || waitingForNetwork {
+            if !autoStartInProgress { autoStartSuppressed = true }
+            stop(); return
+        }
         if !restartingAutomatically { networkRestartCount = 0 }
         clearStartupHint()
         updateCheckTask?.cancel()
@@ -2432,6 +2460,8 @@ extension ReceiverViewController {
 
         instrumentAutoStartSwitch.isOn = UserDefaults.standard.bool(forKey: "experimentalInstrumentAutoStart")
         instrumentAutoStartSwitch.addTarget(self, action: #selector(instrumentAutoStartChanged), for: .valueChanged)
+        configureAutoStart()
+        configureHandlebar()
         let defaults = UserDefaults.standard
         if !defaults.bool(forKey: "didApplyLeftHandDefaultV2") {
             defaults.set(false, forKey: "rightHandDrive"); defaults.set(true, forKey: "didApplyLeftHandDefaultV2")
@@ -3032,6 +3062,8 @@ extension ReceiverViewController {
                     self.ninebotVehicle?.garage.selected?.name ?? CWL("未选车辆")
                 }) { [unowned self] in self.ninebotVehiclePage() })
             }
+            connection.append(.page(CWL("自动启动"), icon: ("bolt.fill", .systemBlue)) { [unowned self] in self.autoStartPage() })
+            connection.append(.page(CWL("车把按键"), icon: ("music.note", .systemGreen)) { [unowned self] in self.handlebarPage() })
             connection.append(.page(CWL("输出设置"), icon: ("slider.horizontal.3", .systemGray)) { [unowned self] in self.headUnitPage() })
             if outputMode == .browser {
                 connection.append(.page(CWL("HTTPS 设置"), icon: ("lock.shield", .systemBlue)) { [unowned self] in self.httpsSettingsPage() })
@@ -4176,3 +4208,170 @@ private final class InstrumentQRScannerViewController: UIViewController, DataSca
     }
 }
 #endif
+
+ 
+// MARK: - 450SR Bluetooth auto-start and handlebar integration
+extension ReceiverViewController {
+    private func configureAutoStart() {
+        let defaults = UserDefaults.standard
+        autoStartBluetoothSwitch.isOn = defaults.object(forKey: "autoStartOnBluetooth") as? Bool ?? true
+        autoStartWiFiSwitch.isOn = defaults.object(forKey: "autoStartOnWiFi") as? Bool ?? true
+        autoStopSwitch.isOn = defaults.object(forKey: "autoStopOnDisconnect") as? Bool ?? true
+        autoStartNameField.text = defaults.string(forKey: "autoStartBluetoothName") ?? "CFMOTO"
+        autoStartNameField.keyboardType = .asciiCapable
+        autoStartNameField.autocorrectionType = .no
+        autoStartNameField.autocapitalizationType = .none
+        [autoStartBluetoothSwitch, autoStartWiFiSwitch, autoStopSwitch].forEach {
+            $0.addTarget(self, action: #selector(autoStartSettingsChanged), for: .valueChanged)
+        }
+        autoStartNameField.addTarget(self, action: #selector(autoStartNameChanged), for: .editingDidEnd)
+        autoStart.nameFilter = autoStartNameField.text ?? ""
+        autoStart.onStateChanged = { [weak self] state in self?.handleAutoStart(state) }
+        autoStart.onTick = { [weak self] in self?.autoStopIfDashboardLost() }
+        autoStart.start()
+    }
+
+    @objc private func autoStartSettingsChanged() {
+        let defaults = UserDefaults.standard
+        defaults.set(autoStartBluetoothSwitch.isOn, forKey: "autoStartOnBluetooth")
+        defaults.set(autoStartWiFiSwitch.isOn, forKey: "autoStartOnWiFi")
+        defaults.set(autoStopSwitch.isOn, forKey: "autoStopOnDisconnect")
+        autoStart.nameFilter = autoStartNameField.text ?? ""
+        reloadVisibleSettings()
+    }
+
+    @objc private func autoStartNameChanged() {
+        let value = autoStartNameField.text ?? ""
+        UserDefaults.standard.set(value, forKey: "autoStartBluetoothName")
+        autoStart.nameFilter = value
+    }
+
+    private func handleAutoStart(_ state: AutoStartCoordinator.State) {
+        let bluetoothHit = autoStartBluetoothSwitch.isOn ? state.bluetoothName : nil
+        let wifiReady = state.wifiIPv4.map(isDashboardNetwork) ?? false
+        let wifiHit = autoStartWiFiSwitch.isOn && wifiReady && outputMode.usesInstrumentWiFi
+        if bluetoothHit == nil && !wifiReady { autoStartSuppressed = false }
+        guard !running, !waitingForNetwork else { return }
+        guard !autoStartSuppressed, identity != nil, bluetoothHit != nil || wifiHit else { return }
+        guard outputMode.usesInstrumentWiFi else {
+            statusLabel.text = CWL("检测到车机蓝牙，请先在「当前输出」选择支持的仪表")
+            return
+        }
+        guard let address = localCarPlayAddress, isDashboardNetwork(address) else {
+            statusLabel.text = CWL("检测到车机蓝牙，正在等待仪表 Wi-Fi…")
+            return
+        }
+        beginAutoStart(trigger: bluetoothHit.map { CWL("车机蓝牙 {1}", [$0]) } ?? CWL("仪表 Wi-Fi"))
+    }
+
+    private func autoStopIfDashboardLost() {
+        guard autoStopSwitch.isOn, outputMode.usesInstrumentWiFi else { return }
+        guard running || waitingForNetwork else { lastDashboardSeen = Date(); return }
+        if let address = ReceiverConfiguration.wifiIPv4Address(), isDashboardNetwork(address) {
+            lastDashboardSeen = Date()
+            return
+        }
+        guard Date().timeIntervalSince(lastDashboardSeen) >= 6 else { return }
+        log(CWL("自动停止：仪表 Wi-Fi 已断开"))
+        stop()
+    }
+
+    private var autoStartDashboardAddress: String? {
+        func value(_ field: UITextField, _ fallback: String) -> String {
+            let text = field.text?.trimmingCharacters(in: .whitespaces) ?? ""
+            return text.isEmpty ? fallback : text
+        }
+        switch outputMode {
+        case .cfmoto5, .cfmoto62: return value(cfmotoAddressField, "192.168.0.1")
+        case .tailing: return value(tailingAddressField, "192.168.1.1")
+        case .ninebot43: return value(ninebot43AddressField, "192.168.169.1")
+        case .ninebot, .ninebotSeven: return value(ninebotAddressField, "192.168.1.1")
+        default: return nil
+        }
+    }
+
+    private func isDashboardNetwork(_ ip: String) -> Bool {
+        func subnet(_ address: String) -> String {
+            address.split(separator: ".").prefix(3).joined(separator: ".")
+        }
+        guard let target = autoStartDashboardAddress else { return false }
+        return subnet(ip) == subnet(target)
+    }
+
+    private func beginAutoStart(trigger: String) {
+        autoStartLastTrigger = trigger
+        log(CWL("自动启动：{1} 已就绪，正在启动 CarPlay", [trigger]))
+        autoStartInProgress = true
+        toggleReceiver()
+        autoStartInProgress = false
+    }
+
+    private func autoStartPage() -> SettingsPageController {
+        page(CWL("自动启动")) { [unowned self] in
+            [
+                SettingsSection(footer: CWL("仅在选择支持的仪表输出且本机 CarPlay 未运行时触发。手动停止后会暂停自动启动，直到蓝牙或仪表 Wi-Fi 断开再重新连接。"), [
+                    .control(CWL("连接车机蓝牙后自动启动"), icon: ("dot.radiowaves.left.and.right", .systemBlue), autoStartBluetoothSwitch),
+                    SettingsRow.field(CWL("蓝牙名称包含"), autoStartNameField, placeholder: CWL("留空匹配任意蓝牙设备")),
+                    .control(CWL("仪表 Wi-Fi 就绪后自动启动"), icon: ("wifi", .systemBlue), autoStartWiFiSwitch),
+                    .control(CWL("仪表 Wi-Fi 断开后自动停止"), icon: ("stop.circle", .systemOrange), autoStopSwitch)
+                ]),
+                SettingsSection(footer: CWL("蓝牙触发只负责启动当前已选仪表的 CarPlay 投屏；不会更改底层 MFi 配件认证配置。"), [
+                    .info(CWL("上次触发"), autoStartLastTrigger.isEmpty ? CWL("尚未触发") : autoStartLastTrigger)
+                ])
+            ]
+        }
+    }
+
+    private func configureHandlebar() {
+        let bridge = HandlebarMediaBridge.shared
+        handlebarSwitch.isOn = bridge.isEnabled
+        handlebarDirectionSwitch.isOn = bridge.swapsDirection
+        handlebarRestoreSwitch.isOn = bridge.restoresVolume
+        handlebarEntSwitch.isOn = bridge.forwardsEntKey
+        handlebarRouteSwitch.isOn = bridge.restoresRoute
+        handlebarVolumeGestureSwitch.isOn = bridge.longPressSkipEnabled
+        [handlebarSwitch, handlebarDirectionSwitch, handlebarRestoreSwitch, handlebarEntSwitch, handlebarRouteSwitch, handlebarVolumeGestureSwitch].forEach {
+            $0.addTarget(self, action: #selector(handlebarSettingsChanged), for: .valueChanged)
+        }
+        bridge.onEvent = { [weak self] message in
+            guard let self else { return }
+            self.handlebarLastEvent = message
+            self.handlebarEventHistory.append(message)
+            if self.handlebarEventHistory.count > 100 { self.handlebarEventHistory.removeFirst(self.handlebarEventHistory.count - 100) }
+            self.log(message)
+        }
+        bridge.onCommand = { [weak self] control in self?.receiver.press(control) }
+        bridge.onMediaKey = { [weak self] key in self?.receiver.pressMediaKey(key) }
+    }
+
+    @objc private func handlebarSettingsChanged() {
+        let bridge = HandlebarMediaBridge.shared
+        bridge.isEnabled = handlebarSwitch.isOn
+        bridge.swapsDirection = handlebarDirectionSwitch.isOn
+        bridge.restoresVolume = handlebarRestoreSwitch.isOn
+        bridge.forwardsEntKey = handlebarEntSwitch.isOn
+        bridge.restoresRoute = handlebarRouteSwitch.isOn
+        bridge.longPressSkipEnabled = handlebarVolumeGestureSwitch.isOn
+        bridge.stop()
+        if running && (bridge.isEnabled || bridge.restoresRoute) { bridge.start() }
+        reloadVisibleSettings()
+    }
+
+    private func handlebarPage() -> SettingsPageController {
+        page(CWL("车把按键")) { [unowned self] in
+            [
+                SettingsSection(footer: CWL("短按车把上下键保持原有音量行为；连续快速步进识别为长按并转成 CarPlay 切歌。来电或通话中按键可接听/挂断。"), [
+                    .control(CWL("启用车把按键控制"), icon: ("music.note", .systemGreen), handlebarSwitch),
+                    .control(CWL("长按上下键切歌"), icon: ("music.note.list", .systemPurple), handlebarVolumeGestureSwitch),
+                    .control(CWL("上键上一曲、下键下一曲"), icon: ("arrow.up.arrow.down", .systemBlue), handlebarDirectionSwitch),
+                    .control(CWL("切歌后恢复音量"), icon: ("speaker.wave.2", .systemOrange), handlebarRestoreSwitch),
+                    .control(CWL("ENT 键转 CarPlay 控制"), icon: ("hand.raised", .systemRed), handlebarEntSwitch),
+                    .control(CWL("车机抢占声音后尝试恢复"), icon: ("arrow.triangle.branch", .systemBlue), handlebarRouteSwitch)
+                ]),
+                SettingsSection(footer: CWL("蓝牙耳机本地音量键无法与车把按键完全区分；自动恢复蓝牙输出受 iOS 音频路由策略限制。"), [
+                    .info(CWL("上次按键事件"), handlebarLastEvent.isEmpty ? CWL("尚未触发") : handlebarLastEvent)
+                ])
+            ]
+        }
+    }
+}
