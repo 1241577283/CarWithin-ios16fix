@@ -69,7 +69,7 @@ final class AutoStartCoordinator {
     private func sample() {
         wifiIPv4 = ReceiverConfiguration.wifiIPv4Address()
         bluetoothName = Self.bluetoothAudioPort()
-        onTick?()
+        DispatchQueue.main.async { [weak self] in self?.onTick?() }
         evaluate()
     }
 
